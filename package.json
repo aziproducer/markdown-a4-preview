@@ -1,0 +1,105 @@
+{
+  "name": "markdown-a4-preview",
+  "displayName": "Markdown A4 Preview",
+  "description": "A4ページ境界付きMarkdownプレビュー＋Markdown PDF設定エディタ",
+  "version": "0.3.7",
+  "publisher": "aziproducer",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "scripts": {
+    "local:install": "powershell -ExecutionPolicy Bypass -File .\\build-local.ps1"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onLanguage:markdown"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "markdownA4Preview.open",
+        "title": "A4プレビューを開く",
+        "category": "Markdown A4",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "markdownA4Preview.insertPageBreak",
+        "title": "改ページを挿入",
+        "category": "Markdown A4"
+      },
+      {
+        "command": "markdownA4Preview.removePageBreak",
+        "title": "改ページを削除（最寄り）",
+        "category": "Markdown A4"
+      },
+      {
+        "command": "markdownA4Preview.removeAllPageBreaks",
+        "title": "全ての改ページを削除",
+        "category": "Markdown A4"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "resourceLangId == markdown",
+          "command": "markdownA4Preview.open",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "when": "resourceLangId == markdown",
+          "command": "markdownA4Preview.open",
+          "group": "markdownA4@1"
+        },
+        {
+          "when": "resourceLangId == markdown",
+          "command": "markdownA4Preview.insertPageBreak",
+          "group": "markdownA4@2"
+        },
+        {
+          "when": "resourceLangId == markdown",
+          "command": "markdownA4Preview.removePageBreak",
+          "group": "markdownA4@3"
+        },
+        {
+          "when": "resourceLangId == markdown",
+          "command": "markdownA4Preview.removeAllPageBreaks",
+          "group": "markdownA4@4"
+        }
+      ],
+      "explorer/context": [
+        {
+          "when": "resourceLangId == markdown",
+          "command": "markdownA4Preview.open",
+          "group": "markdownA4"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "markdownA4Preview.open",
+        "key": "ctrl+shift+a",
+        "when": "resourceLangId == markdown"
+      },
+      {
+        "command": "markdownA4Preview.insertPageBreak",
+        "key": "ctrl+shift+enter",
+        "when": "resourceLangId == markdown && editorTextFocus"
+      }
+    ]
+  },
+  "dependencies": {
+    "highlight.js": "^11.11.1",
+    "markdown-it": "^14.0.0",
+    "markdown-it-checkbox": "^1.1.0"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.7.1"
+  }
+}
+
