@@ -2,7 +2,7 @@
   "name": "markdown-a4-preview",
   "displayName": "Markdown A4 Preview",
   "description": "A4ページ境界付きMarkdownプレビュー＋Markdown PDF設定エディタ",
-  "version": "0.3.7",
+  "version": "0.6.3",
   "publisher": "aziproducer",
   "engines": {
     "vscode": "^1.85.0"
@@ -39,6 +39,18 @@
         "command": "markdownA4Preview.removeAllPageBreaks",
         "title": "全ての改ページを削除",
         "category": "Markdown A4"
+      },
+      {
+        "command": "markdownA4Preview.saveMarkdown",
+        "title": "Markdownを保存",
+        "category": "Markdown A4",
+        "icon": "$(save)"
+      },
+      {
+        "command": "markdownA4Preview.exportPdf",
+        "title": "Markdown PDF: Export (pdf)",
+        "category": "Markdown A4",
+        "icon": "$(export)"
       }
     ],
     "menus": {
@@ -69,6 +81,16 @@
           "when": "resourceLangId == markdown",
           "command": "markdownA4Preview.removeAllPageBreaks",
           "group": "markdownA4@4"
+        },
+        {
+          "when": "resourceLangId == markdown",
+          "command": "markdownA4Preview.saveMarkdown",
+          "group": "markdownA4@5"
+        },
+        {
+          "when": "resourceLangId == markdown",
+          "command": "markdownA4Preview.exportPdf",
+          "group": "markdownA4@6"
         }
       ],
       "explorer/context": [
@@ -76,6 +98,16 @@
           "when": "resourceLangId == markdown",
           "command": "markdownA4Preview.open",
           "group": "markdownA4"
+        },
+        {
+          "when": "resourceLangId == markdown",
+          "command": "markdownA4Preview.saveMarkdown",
+          "group": "markdownA4@2"
+        },
+        {
+          "when": "resourceLangId == markdown",
+          "command": "markdownA4Preview.exportPdf",
+          "group": "markdownA4@3"
         }
       ]
     },
@@ -102,4 +134,3 @@
     "@vscode/vsce": "^3.7.1"
   }
 }
-

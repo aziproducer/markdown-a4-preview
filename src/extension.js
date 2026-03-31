@@ -24,6 +24,10 @@ let trackedDocument = undefined;
 /** @type {vscode.Selection | undefined} */
 let trackedSelection = undefined;
 
+const DEFAULT_MARKDOWN_PDF_FONT_SIZE = 14;
+const DEFAULT_MARKDOWN_PDF_LINE_HEIGHT_RATIO = 22 / 14;
+const MANAGED_TYPOGRAPHY_STYLE_PATH = '.vscode/markdown-pdf.typography.css';
+
 function getWorkspaceRootPath(document) {
     return vscode.workspace.getWorkspaceFolder(document.uri)?.uri.fsPath ||
            vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -49,6 +53,232 @@ function getConfigUpdateTarget(key, document) {
     }
 
     return vscode.ConfigurationTarget.Global;
+}
+
+function getDefaultTypography() {
+    return {
+        fontSizePx: DEFAULT_MARKDOWN_PDF_FONT_SIZE,
+        lineHeightRatio: DEFAULT_MARKDOWN_PDF_LINE_HEIGHT_RATIO,
+    };
+}
+
+function normalizeTypography(fontSizePx, lineHeightRatio) {
+    const safeFontSize = Number.isFinite(fontSizePx) && fontSizePx > 0
+        ? Number(fontSizePx.toFixed(2))
+        : DEFAULT_MARKDOWN_PDF_FONT_SIZE;
+    const safeLineHeightRatio = Number.isFinite(lineHeightRatio) && lineHeightRatio > 0
+        ? Number(lineHeightRatio.toFixed(3))
+        : DEFAULT_MARKDOWN_PDF_LINE_HEIGHT_RATIO;
+
+    return {
+        fontSizePx: safeFontSize,
+        lineHeightRatio: safeLineHeightRatio,
+    };
+}
+
+function formatCssNumber(value, fractionDigits = 3) {
+    return Number(value.toFixed(fractionDigits)).toString();
+}
+
+function toComparablePath(filePath) {
+    return path.resolve(filePath).replace(/\\/g, '/').toLowerCase();
+}
+
+function parseFontSizePx(value) {
+    if (typeof value === 'number') {
+        return Number.isFinite(value) && value > 0 ? value : undefined;
+    }
+
+    const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    if (!text) {
+        return undefined;
+    }
+
+    const numeric = parseFloat(text);
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+        return undefined;
+    }
+
+    if (text.endsWith('px') || /^-?\d*\.?\d+$/.test(text)) {
+        return numeric;
+    }
+    if (text.endsWith('pt')) {
+        return numeric * 96 / 72;
+    }
+
+    return undefined;
+}
+
+function parseLineHeightRatio(value, fontSizePx) {
+    const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    if (!text || text === 'normal') {
+        return undefined;
+    }
+
+    const numeric = parseFloat(text);
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+        return undefined;
+    }
+
+    if (/^-?\d*\.?\d+$/.test(text)) {
+        return numeric;
+    }
+    if (text.endsWith('%')) {
+        return numeric / 100;
+    }
+    if (text.endsWith('em')) {
+        return numeric;
+    }
+    if (text.endsWith('px')) {
+        return numeric / fontSizePx;
+    }
+    if (text.endsWith('pt')) {
+        return (numeric * 96 / 72) / fontSizePx;
+    }
+
+    return undefined;
+}
+
+function selectorTargetsBody(selector) {
+    return /(^|[\s>+~])body(?=$|[\s>+~.#:\[])/i.test(selector.trim());
+}
+
+function parseTypographyFromCss(cssText, currentTypography) {
+    let typography = normalizeTypography(
+        currentTypography?.fontSizePx,
+        currentTypography?.lineHeightRatio
+    );
+    const cleanCss = String(cssText || '').replace(/\/\*[\s\S]*?\*\//g, '');
+    const ruleRegex = /([^{}]+)\{([^{}]*)\}/g;
+    let match;
+
+    while ((match = ruleRegex.exec(cleanCss)) !== null) {
+        const selectors = match[1]
+            .split(',')
+            .map(selector => selector.trim())
+            .filter(Boolean);
+        if (!selectors.some(selectorTargetsBody)) {
+            continue;
+        }
+
+        let fontSizeValue;
+        let lineHeightValue;
+        match[2].split(';').forEach(declaration => {
+            const separatorIndex = declaration.indexOf(':');
+            if (separatorIndex === -1) {
+                return;
+            }
+            const propertyName = declaration.slice(0, separatorIndex).trim().toLowerCase();
+            const propertyValue = declaration.slice(separatorIndex + 1).trim();
+            if (propertyName === 'font-size') {
+                fontSizeValue = propertyValue;
+            } else if (propertyName === 'line-height') {
+                lineHeightValue = propertyValue;
+            }
+        });
+
+        const nextFontSize = parseFontSizePx(fontSizeValue) || typography.fontSizePx;
+        const nextLineHeightRatio = parseLineHeightRatio(lineHeightValue, nextFontSize) || typography.lineHeightRatio;
+        typography = normalizeTypography(nextFontSize, nextLineHeightRatio);
+    }
+
+    return typography;
+}
+
+function resolveTypographyFromStylePaths(stylePaths) {
+    let typography = getDefaultTypography();
+
+    for (const stylePath of stylePaths || []) {
+        try {
+            typography = parseTypographyFromCss(
+                fs.readFileSync(stylePath, 'utf8'),
+                typography
+            );
+        } catch (_) {
+            // Ignore unreadable custom style files.
+        }
+    }
+
+    return normalizeTypography(typography.fontSizePx, typography.lineHeightRatio);
+}
+
+function getManagedTypographyStyleInfo(document) {
+    const workspaceRoot = getWorkspaceRootPath(document);
+    if (workspaceRoot) {
+        return {
+            reference: MANAGED_TYPOGRAPHY_STYLE_PATH,
+            absolutePath: path.join(workspaceRoot, MANAGED_TYPOGRAPHY_STYLE_PATH),
+        };
+    }
+
+    const absolutePath = path.join(path.dirname(document.fileName), 'markdown-pdf.typography.css');
+    return {
+        reference: absolutePath,
+        absolutePath,
+    };
+}
+
+async function ensureManagedTypographyStyleRegistered(document) {
+    const config = vscode.workspace.getConfiguration('markdown-pdf', document.uri);
+    const currentStyles = Array.isArray(config.get('styles', []))
+        ? config.get('styles', [])
+        : [];
+    const managedStyle = getManagedTypographyStyleInfo(document);
+    const nextStyles = [];
+
+    for (const styleEntry of currentStyles) {
+        const normalizedEntry = typeof styleEntry === 'string' ? styleEntry.trim() : '';
+        let resolvedPath;
+        try {
+            resolvedPath = normalizedEntry ? resolveResourcePath(normalizedEntry, document) : undefined;
+        } catch (_) {
+            resolvedPath = undefined;
+        }
+
+        const isManagedEntry = normalizedEntry === managedStyle.reference
+            || (resolvedPath && toComparablePath(resolvedPath) === toComparablePath(managedStyle.absolutePath));
+        if (!isManagedEntry) {
+            nextStyles.push(styleEntry);
+        }
+    }
+
+    nextStyles.push(managedStyle.reference);
+
+    const shouldUpdate = nextStyles.length !== currentStyles.length
+        || nextStyles.some((value, index) => value !== currentStyles[index]);
+    if (shouldUpdate) {
+        await config.update(
+            'styles',
+            nextStyles,
+            getConfigUpdateTarget('styles', document)
+        );
+    }
+
+    return managedStyle;
+}
+
+async function writeManagedTypographyStyle(document, typography) {
+    const managedStyle = await ensureManagedTypographyStyleRegistered(document);
+    const normalized = normalizeTypography(
+        Number(typography?.fontSizePx),
+        Number(typography?.lineHeightRatio)
+    );
+    fs.mkdirSync(path.dirname(managedStyle.absolutePath), { recursive: true });
+
+    const cssText = [
+        '/* Managed by markdown-a4-preview / markdown-a4-preview が管理 */',
+        'body {',
+        `    font-size: ${formatCssNumber(normalized.fontSizePx, 2)}px;`,
+        `    line-height: ${formatCssNumber(normalized.lineHeightRatio)};`,
+        '}',
+        ''
+    ].join('\n');
+
+    fs.writeFileSync(managedStyle.absolutePath, cssText, 'utf8');
+    return {
+        ...managedStyle,
+        typography: normalized,
+    };
 }
 
 function splitResourceReference(reference) {
@@ -141,6 +371,96 @@ function resolveCustomStylePaths(document, styleEntries) {
         }
     }
     return resolvedPaths;
+}
+
+function resolveMarkdownStylePaths(document) {
+    const config = vscode.workspace.getConfiguration('markdown', document?.uri);
+    return resolveCustomStylePaths(document, config.get('styles', []));
+}
+
+function resolveHighlightStylePath(context, styleEntry) {
+    const normalized = typeof styleEntry === 'string' ? styleEntry.trim() : '';
+    const fileName = normalized
+        ? (normalized.endsWith('.css') ? normalized : `${normalized}.css`)
+        : 'tomorrow.css';
+
+    const bundledHighlightStyle = path.join(context.extensionPath, 'node_modules', 'highlight.js', 'styles', fileName);
+    if (fs.existsSync(bundledHighlightStyle)) {
+        return bundledHighlightStyle;
+    }
+
+    const mediaFallback = path.join(context.extensionPath, 'media', 'tomorrow.css');
+    if (fs.existsSync(mediaFallback)) {
+        return mediaFallback;
+    }
+
+    return undefined;
+}
+
+function resolveCssResourcePath(reference, cssFilePath, document) {
+    if (!reference) {
+        return undefined;
+    }
+
+    const { pathPart } = splitResourceReference(reference);
+    if (!pathPart || isExternalResource(pathPart)) {
+        return undefined;
+    }
+
+    if (pathPart.startsWith('file://')) {
+        return vscode.Uri.parse(pathPart).fsPath;
+    }
+
+    if (path.isAbsolute(pathPart)) {
+        return pathPart;
+    }
+
+    const cssRelativePath = path.resolve(path.dirname(cssFilePath), pathPart);
+    if (fs.existsSync(cssRelativePath)) {
+        return cssRelativePath;
+    }
+
+    return resolveResourcePath(reference, document);
+}
+
+function rewriteCssUrls(cssText, cssFilePath, document, webview) {
+    return String(cssText || '').replace(/url\(([^)]+)\)/gi, (match, rawReference) => {
+        const reference = String(rawReference || '').trim().replace(/^["']|["']$/g, '');
+        if (!reference || /^(?:data:|https?:|file:|\/\/|#)/i.test(reference)) {
+            return match;
+        }
+
+        try {
+            const resolvedPath = resolveCssResourcePath(reference, cssFilePath, document);
+            if (!resolvedPath || !fs.existsSync(resolvedPath)) {
+                return match;
+            }
+            const resourceUri = webview.asWebviewUri(vscode.Uri.file(resolvedPath)).toString();
+            return `url("${resourceUri}")`;
+        } catch (_) {
+            return match;
+        }
+    });
+}
+
+function scopeCssForPreview(cssText, scopeSelector) {
+    return String(cssText || '')
+        .replace(/(^|[\s,{>+~])html(?=($|[\s,{>+~.#:\[]))/gm, `$1${scopeSelector}`)
+        .replace(/(^|[\s,{>+~])body(?=($|[\s,{>+~.#:\[]))/gm, `$1${scopeSelector}`)
+        .replace(/(^|[\s,{>+~]):root(?=($|[\s,{>+~.#:\[]))/gm, `$1${scopeSelector}`);
+}
+
+function buildScopedStyleTag(stylePath, document, webview, scopeSelector) {
+    try {
+        const cssText = fs.readFileSync(stylePath, 'utf8');
+        const scopedCss = scopeCssForPreview(
+            rewriteCssUrls(cssText, stylePath, document, webview),
+            scopeSelector
+        ).replace(/<\/style/gi, '<\\/style');
+        return `<style data-source="${path.basename(stylePath)}">\n${scopedCss}\n</style>`;
+    } catch (_) {
+        return '';
+    }
 }
 
 function getLocalResourceRoots(context, document, extraFilePaths = []) {
@@ -276,6 +596,148 @@ function getTrackedCursorLine() {
     return trackedSelection?.active.line ?? 0;
 }
 
+function getTrackedSelectionInfo() {
+    const editor = getActiveOrTrackedMarkdownEditor();
+    const selection = (currentPanel && trackedSelection)
+        ? trackedSelection
+        : (editor?.selection ?? trackedSelection);
+
+    if (!selection) {
+        return {
+            anchorLine: -1,
+            activeLine: -1,
+            startLine: -1,
+            endLine: -1,
+            isEmpty: true
+        };
+    }
+
+    return {
+        anchorLine: selection.anchor.line,
+        activeLine: selection.active.line,
+        startLine: Math.min(selection.anchor.line, selection.active.line),
+        endLine: Math.max(selection.anchor.line, selection.active.line),
+        isEmpty: selection.isEmpty
+    };
+}
+
+async function resolveMarkdownDocument(uri) {
+    if (uri?.fsPath) {
+        const document = await vscode.workspace.openTextDocument(uri);
+        if (document.languageId === 'markdown') {
+            trackedDocument = document;
+            return document;
+        }
+        return undefined;
+    }
+
+    return getTrackedMarkdownDocument();
+}
+
+async function saveMarkdownDocument(uri) {
+    const document = await resolveMarkdownDocument(uri);
+    if (!document) {
+        vscode.window.showWarningMessage('Markdownファイルを開いてください');
+        return false;
+    }
+
+    const saved = await document.save();
+    if (!saved) {
+        vscode.window.showWarningMessage('Markdownの保存に失敗しました');
+    }
+    return saved;
+}
+
+function getMarkdownPdfExtension() {
+    return vscode.extensions.getExtension('yzane.markdown-pdf');
+}
+
+async function ensureMarkdownPdfAvailable() {
+    let extension = getMarkdownPdfExtension();
+    if (extension) {
+        return extension;
+    }
+
+    const action = await vscode.window.showWarningMessage(
+        'PDFエクスポートには Markdown PDF 拡張が必要です。',
+        'インストール',
+        'キャンセル'
+    );
+    if (action !== 'インストール') {
+        return undefined;
+    }
+
+    try {
+        await vscode.commands.executeCommand('workbench.extensions.installExtension', 'yzane.markdown-pdf');
+    } catch (_) {
+        try {
+            await vscode.commands.executeCommand('extension.open', 'yzane.markdown-pdf');
+        } catch (_) {
+            await vscode.commands.executeCommand('workbench.extensions.search', '@id:yzane.markdown-pdf');
+        }
+    }
+
+    extension = getMarkdownPdfExtension();
+    if (!extension) {
+        vscode.window.showInformationMessage('Markdown PDF のインストール後に、もう一度 PDF エクスポートを実行してください。');
+        return undefined;
+    }
+
+    return extension;
+}
+
+async function exportMarkdownDocumentToPdf(uri) {
+    const extension = await ensureMarkdownPdfAvailable();
+    if (!extension) {
+        return false;
+    }
+
+    const document = await resolveMarkdownDocument(uri);
+    if (!document) {
+        vscode.window.showWarningMessage('Markdownファイルを開いてください');
+        return false;
+    }
+
+    if (!await document.save()) {
+        vscode.window.showWarningMessage('Markdownを保存できなかったため、PDFエクスポートを中止しました');
+        return false;
+    }
+
+    if (!extension.isActive) {
+        try {
+            await extension.activate();
+        } catch (_) {
+            // The export command below will surface any remaining activation issue.
+        }
+    }
+
+    const editor = await vscode.window.showTextDocument(document, {
+        viewColumn: vscode.ViewColumn.One,
+        preserveFocus: false,
+        preview: false
+    });
+    trackedDocument = document;
+    trackedSelection = editor.selection;
+    await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
+
+    if (!vscode.window.activeTextEditor || vscode.window.activeTextEditor.document !== document) {
+        await vscode.window.showTextDocument(document, {
+            viewColumn: editor.viewColumn,
+            preserveFocus: false,
+            preview: false
+        });
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 50));
+    if (!vscode.window.activeTextEditor || vscode.window.activeTextEditor.document !== document) {
+        vscode.window.showWarningMessage('PDF出力の前にMarkdownエディタへフォーカスを戻せませんでした');
+        return false;
+    }
+
+    await vscode.commands.executeCommand('extension.markdown-pdf.pdf');
+    return true;
+}
+
 function findNearestPageBreakLine(lines, cursorLine) {
     let nearestLine = -1;
     let nearestDist = Infinity;
@@ -330,6 +792,60 @@ async function removePageBreakAtLine(document, targetLine) {
     return vscode.workspace.applyEdit(edit);
 }
 
+function getExplicitPageBreakLines(lines) {
+    const pageBreakLines = [];
+    lines.forEach((line, index) => {
+        if (isPageBreakLine(line)) {
+            pageBreakLines.push(index);
+        }
+    });
+    return pageBreakLines;
+}
+
+async function removePageBreakWithFallback(document, options = {}) {
+    const lines = document.getText().split('\n');
+    const explicitBreakLines = getExplicitPageBreakLines(lines);
+
+    if (Number.isInteger(options.line) && explicitBreakLines.includes(options.line)) {
+        return {
+            removed: await removePageBreakAtLine(document, options.line),
+            line: options.line,
+        };
+    }
+
+    if (Number.isInteger(options.ordinal) && options.ordinal >= 0 && options.ordinal < explicitBreakLines.length) {
+        const ordinalLine = explicitBreakLines[options.ordinal];
+        return {
+            removed: await removePageBreakAtLine(document, ordinalLine),
+            line: ordinalLine,
+        };
+    }
+
+    const hintCandidates = [options.hintLine, options.line]
+        .filter(value => Number.isInteger(value) && value >= 0);
+    for (const hintLine of hintCandidates) {
+        const nearestLine = explicitBreakLines.reduce((nearest, currentLine) => {
+            if (nearest < 0) {
+                return currentLine;
+            }
+            return Math.abs(currentLine - hintLine) < Math.abs(nearest - hintLine)
+                ? currentLine
+                : nearest;
+        }, -1);
+        if (nearestLine >= 0) {
+            return {
+                removed: await removePageBreakAtLine(document, nearestLine),
+                line: nearestLine,
+            };
+        }
+    }
+
+    return {
+        removed: false,
+        line: -1,
+    };
+}
+
 async function removeAllPageBreaksFromDocument(document) {
     const text = document.getText();
     let newText = text.replace(PAGE_BREAK_REGEX, '\n');
@@ -357,8 +873,19 @@ function activate(context) {
                 return;
             }
 
+            if (currentPanel && trackedDocument && e.textEditor.document !== trackedDocument) {
+                return;
+            }
+
             trackedDocument = e.textEditor.document;
             trackedSelection = e.selections[0] || e.textEditor.selection;
+
+            if (currentPanel) {
+                currentPanel.webview.postMessage({
+                    command: 'updateEditorSelection',
+                    selection: getTrackedSelectionInfo()
+                });
+            }
         })
     );
 
@@ -390,7 +917,10 @@ function activate(context) {
             if (!document) return;
 
             const insertLine = Math.min(getTrackedCursorLine() + 1, document.lineCount);
-            await insertPageBreakAtLine(document, insertLine);
+            const inserted = await insertPageBreakAtLine(document, insertLine);
+            if (inserted && currentPanel) {
+                updatePreview(currentPanel, document, context);
+            }
         })
     );
 
@@ -407,7 +937,10 @@ function activate(context) {
                 return;
             }
 
-            await removePageBreakAtLine(document, nearestLine);
+            const removed = await removePageBreakAtLine(document, nearestLine);
+            if (removed && currentPanel) {
+                updatePreview(currentPanel, document, context);
+            }
         })
     );
 
@@ -419,8 +952,23 @@ function activate(context) {
 
             const result = await removeAllPageBreaksFromDocument(document);
             if (result.applied) {
+                if (currentPanel) {
+                    updatePreview(currentPanel, document, context);
+                }
                 vscode.window.showInformationMessage(`${result.count}件の改ページを削除しました`);
             }
+        })
+    );
+
+    context.subscriptions.push(
+        vscode.commands.registerCommand('markdownA4Preview.saveMarkdown', async (uri) => {
+            await saveMarkdownDocument(uri);
+        })
+    );
+
+    context.subscriptions.push(
+        vscode.commands.registerCommand('markdownA4Preview.exportPdf', async (uri) => {
+            await exportMarkdownDocumentToPdf(uri);
         })
     );
 }
@@ -508,8 +1056,8 @@ function openPreview(context, editor) {
     currentPanel.title = `A4 Preview: ${path.basename(editor.document.fileName)}`;
 }
 
-function getMarkdownPdfConfig() {
-    const config = vscode.workspace.getConfiguration('markdown-pdf');
+function getMarkdownPdfConfig(document) {
+    const config = vscode.workspace.getConfiguration('markdown-pdf', document?.uri);
     return {
         marginTop: config.get('margin.top', '1.5cm'),
         marginBottom: config.get('margin.bottom', '1cm'),
@@ -523,6 +1071,7 @@ function getMarkdownPdfConfig() {
         printBackground: config.get('printBackground', true),
         styles: config.get('styles', []),
         includeDefaultStyles: config.get('includeDefaultStyles', true),
+        highlight: config.get('highlight', true),
         highlightStyle: config.get('highlightStyle', ''),
         breaks: config.get('breaks', false),
     };
@@ -541,6 +1090,21 @@ async function handleWebviewMessage(message, context) {
         } catch (err) {
             vscode.window.showErrorMessage(`設定の保存に失敗: ${err.message}`);
         }
+    } else if (message.command === 'updateTypography') {
+        const document = getTrackedMarkdownDocument();
+        if (!document) return;
+
+        try {
+            await writeManagedTypographyStyle(document, {
+                fontSizePx: message.fontSizePx,
+                lineHeightRatio: message.lineHeightRatio,
+            });
+            if (currentPanel) {
+                updatePreview(currentPanel, document, context);
+            }
+        } catch (err) {
+            vscode.window.showErrorMessage(`markdown-pdf 用 CSS の保存に失敗: ${err.message}`);
+        }
     } else if (message.command === 'insertPageBreak') {
         // Insert page break from webview
         const line = message.insertLine ?? message.afterLine;
@@ -553,7 +1117,10 @@ async function handleWebviewMessage(message, context) {
         if (!document) return;
 
         if (typeof line === 'number' && line >= 0) {
-            await insertPageBreakAtLine(document, line);
+            const inserted = await insertPageBreakAtLine(document, line);
+            if (inserted && currentPanel) {
+                updatePreview(currentPanel, document, context);
+            }
         }
     } else if (message.command === 'removePageBreak') {
         const document = getTrackedMarkdownDocument();
@@ -566,18 +1133,29 @@ async function handleWebviewMessage(message, context) {
             return;
         }
 
-        const lines = document.getText().split('\n');
-
-        if (typeof targetLine === 'number' && targetLine >= 0 && targetLine < lines.length) {
-            await removePageBreakAtLine(document, targetLine);
+        const result = await removePageBreakWithFallback(document, {
+            line: targetLine,
+            ordinal: Number.isInteger(message.ordinal) ? message.ordinal : undefined,
+            hintLine: Number.isInteger(message.hintLine) ? message.hintLine : undefined,
+        });
+        if (result.removed) {
+            if (currentPanel) {
+                updatePreview(currentPanel, document, context);
+            }
+        } else {
+            vscode.window.showInformationMessage('改ページの削除対象が見つかりませんでした');
         }
     } else if (message.command === 'removeAllPageBreaks') {
         vscode.commands.executeCommand('markdownA4Preview.removeAllPageBreaks');
+    } else if (message.command === 'saveMarkdown') {
+        vscode.commands.executeCommand('markdownA4Preview.saveMarkdown');
+    } else if (message.command === 'exportPdf') {
+        vscode.commands.executeCommand('markdownA4Preview.exportPdf');
     }
 }
 
 function updatePreview(panel, document, context) {
-    const pdfConfig = getMarkdownPdfConfig();
+    const pdfConfig = getMarkdownPdfConfig(document);
     const markdownText = document.getText();
     const fileName = path.basename(document.fileName, '.md');
 
@@ -586,6 +1164,9 @@ function updatePreview(panel, document, context) {
         breaks: pdfConfig.breaks,
         linkify: true,
         highlight: function (str, lang) {
+            if (!pdfConfig.highlight) {
+                return '';
+            }
             if (lang && hljs.getLanguage(lang)) {
                 try {
                     return hljs.highlight(str, { language: lang }).value;
@@ -597,21 +1178,36 @@ function updatePreview(panel, document, context) {
     // Match vscode-markdown-pdf task list rendering so preview stays close to exported PDF.
     md.use(markdownItCheckbox);
 
+    const markdownStylePaths = resolveMarkdownStylePaths(document);
     const customStylePaths = resolveCustomStylePaths(document, pdfConfig.styles);
+    const bundledMarkdownStylePath = path.join(context.extensionPath, 'media', 'markdown.css');
+    const bundledPdfStylePath = path.join(context.extensionPath, 'media', 'markdown-pdf.css');
+    const highlightStylePath = pdfConfig.highlight
+        ? resolveHighlightStylePath(context, pdfConfig.highlightStyle)
+        : undefined;
+    const previewStylePaths = [
+        ...(pdfConfig.includeDefaultStyles && fs.existsSync(bundledMarkdownStylePath) ? [bundledMarkdownStylePath] : []),
+        ...markdownStylePaths,
+        ...(highlightStylePath ? [highlightStylePath] : []),
+        ...(pdfConfig.includeDefaultStyles && fs.existsSync(bundledPdfStylePath) ? [bundledPdfStylePath] : []),
+        ...customStylePaths
+    ];
+    const renderedStyleTags = previewStylePaths
+        .map(stylePath => buildScopedStyleTag(stylePath, document, panel.webview, '.mdpdf-root'))
+        .filter(Boolean)
+        .join('\n    ');
+    const initialTypography = resolveTypographyFromStylePaths(previewStylePaths);
     panel.webview.options = {
         enableScripts: true,
-        localResourceRoots: getLocalResourceRoots(context, document, customStylePaths),
+        localResourceRoots: getLocalResourceRoots(
+            context,
+            document,
+            previewStylePaths
+        ),
     };
 
     const htmlBody = rewriteHtmlResourcePaths(md.render(markdownText), document, panel.webview);
     const blockSourceLines = getBlockSourceLines(md, markdownText);
-
-    const mediaUri = panel.webview.asWebviewUri(
-        vscode.Uri.file(path.join(context.extensionPath, 'media'))
-    );
-
-    const customStyleLinks = customStylePaths
-        .map(stylePath => panel.webview.asWebviewUri(vscode.Uri.file(stylePath)).toString());
 
     // Build source line map for page-break insertion
     const lines = markdownText.split('\n');
@@ -624,32 +1220,35 @@ function updatePreview(panel, document, context) {
 
     const today = new Date().toISOString().split('T')[0];
     const extensionVersion = context.extension.packageJSON.version || '0.0.0';
+    const selectionInfo = getTrackedSelectionInfo();
 
     panel.webview.html = getWebviewHtml({
-        mediaUri,
         htmlBody,
         pdfConfig,
         fileName,
         today,
-        customStyleLinks,
+        renderedStyleTags,
         pageBreakLines,
         blockSourceLines,
         totalSourceLines: lines.length,
         extensionVersion,
+        selectionInfo,
+        initialTypography
     });
 }
 
 function getWebviewHtml({
-    mediaUri,
     htmlBody,
     pdfConfig,
     fileName,
     today,
-    customStyleLinks,
+    renderedStyleTags,
     pageBreakLines,
     blockSourceLines,
     totalSourceLines,
-    extensionVersion
+    extensionVersion,
+    selectionInfo,
+    initialTypography
 }) {
     const configJson = JSON.stringify(pdfConfig);
 
@@ -658,10 +1257,7 @@ function getWebviewHtml({
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <link rel="stylesheet" href="${mediaUri}/markdown.css">
-    <link rel="stylesheet" href="${mediaUri}/markdown-pdf.css">
-    <link rel="stylesheet" href="${mediaUri}/tomorrow.css">
-    ${customStyleLinks.map(styleUri => `<link rel="stylesheet" href="${styleUri}">`).join('\n    ')}
+    ${renderedStyleTags}
     <style>
         :root {
             --scale: ${pdfConfig.scale};
@@ -674,7 +1270,7 @@ function getWebviewHtml({
         html, body {
             margin: 0 !important; padding: 0 !important;
             background: #e0e0e0;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe WPC", "Segoe UI", "Meiryo", sans-serif;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe WPC", "Segoe UI", "Ubuntu", "Droid Sans", sans-serif, "Meiryo";
         }
 
         /* ===== Toolbar ===== */
@@ -691,6 +1287,8 @@ function getWebviewHtml({
             font-size: 11px; white-space: nowrap;
         }
         #toolbar button:hover { background: #005a9e; }
+        #toolbar button.active { background: #0d7a43; }
+        #toolbar button.active:hover { background: #095f33; }
         #toolbar button.danger { background: #c44; }
         #toolbar button.danger:hover { background: #a33; }
         #toolbar .separator { width: 1px; height: 20px; background: #555; }
@@ -714,6 +1312,9 @@ function getWebviewHtml({
         .sr input[type="text"] { width: 65px; padding: 2px 5px; border: 1px solid #ccc; border-radius: 3px; font-size: 11px; }
         .sr input[type="range"] { flex: 1; }
         .sr .vd { min-width: 36px; text-align: right; font-size: 11px; color: #007acc; }
+        .sg.preview-adjust.disabled { opacity: 0.5; }
+        .sg.preview-adjust.disabled input[type="range"] { cursor: not-allowed; }
+        .sg-hint { margin: 4px 0 0; color: #666; font-size: 10px; line-height: 1.4; }
 
         /* ===== Page container ===== */
         #page-container {
@@ -754,21 +1355,146 @@ function getWebviewHtml({
             font-size: 9px; color: #888; position: absolute; bottom: 0;
         }
         .page-content {
-            position: absolute; overflow: hidden; padding: 0 12px; color: #333;
+            position: absolute; overflow: hidden;
             cursor: text; user-select: text;
         }
         .page-content * { cursor: text !important; }
         .page-content .md-block[data-source-line] { position: relative; }
-        .page-content h1, .page-content h2, .page-content h3,
-        .page-content h4, .page-content h5, .page-content h6 { color: #000; }
-        .page-content a { color: #4271ae; }
-        .page-content table { color: #333; }
-        .page-content blockquote { color: #555; }
-        .page-content hr { border-color: rgba(0,0,0,0.18); }
+        .mdpdf-root {
+            width: 100%;
+            min-height: 100%;
+            overflow-wrap: break-word;
+            color: #111;
+            text-rendering: geometricPrecision;
+            -webkit-font-smoothing: antialiased;
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
+        }
+        .mdpdf-root input[type="checkbox"] {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            margin: 0;
+            opacity: 0;
+            pointer-events: none;
+        }
+        .mdpdf-root input[type="checkbox"] + label {
+            position: relative;
+            display: inline-block;
+            min-height: 16px;
+            padding-left: 24px;
+            line-height: inherit;
+            color: inherit;
+            vertical-align: middle;
+            cursor: text;
+        }
+        .mdpdf-root input[type="checkbox"] + label::before {
+            content: "";
+            position: absolute;
+            left: 0;
+            top: 50%;
+            width: 16px;
+            height: 16px;
+            border: 2px solid #111;
+            border-radius: 3px;
+            background: #fff;
+            transform: translateY(-50%);
+            box-sizing: border-box;
+        }
+        .mdpdf-root input[type="checkbox"]:checked + label::after {
+            content: "";
+            position: absolute;
+            left: 4px;
+            top: 50%;
+            width: 8px;
+            height: 5px;
+            border-left: 2px solid #111;
+            border-bottom: 2px solid #111;
+            transform: translateY(-65%) rotate(-45deg);
+            box-sizing: border-box;
+        }
+        .mdpdf-status {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            vertical-align: middle;
+            line-height: 1;
+        }
+        .mdpdf-status-check {
+            position: relative;
+            width: 16px;
+            height: 16px;
+            min-width: 16px;
+            min-height: 16px;
+        }
+        .mdpdf-status-check::before {
+            content: "";
+            position: absolute;
+            inset: 0;
+            border: 2px solid #111;
+            border-radius: 3px;
+            background: #fff;
+            box-sizing: border-box;
+        }
+        .mdpdf-status-check::after {
+            content: "";
+            position: absolute;
+            left: 4px;
+            top: 3px;
+            width: 7px;
+            height: 4px;
+            border-left: 2px solid #111;
+            border-bottom: 2px solid #111;
+            transform: rotate(-45deg);
+            box-sizing: border-box;
+        }
+        .mdpdf-status-cross {
+            min-width: 16px;
+            min-height: 16px;
+            color: #c44;
+            font-size: 17px;
+            font-weight: 700;
+        }
+        body.pdf-faithful-mode .margin-guide {
+            border-color: rgba(0, 0, 0, 0.08);
+        }
         .margin-guide {
             position: absolute;
             border: 1px dashed rgba(0, 120, 215, 0.15);
             pointer-events: none;
+        }
+        .insert-marker {
+            position: absolute;
+            left: 0;
+            right: 0;
+            height: 0;
+            border-top: 2px solid #007acc;
+            pointer-events: none;
+            z-index: 16;
+        }
+        .insert-marker::after {
+            content: attr(data-label);
+            position: absolute;
+            right: 6px;
+            top: -11px;
+            padding: 1px 6px;
+            border-radius: 999px;
+            background: #007acc;
+            color: #fff;
+            font-size: 10px;
+            font-weight: 700;
+            white-space: nowrap;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.16);
+        }
+        .editor-cursor {
+            position: absolute;
+            left: 3px;
+            width: 3px;
+            border-radius: 999px;
+            background: #e95420;
+            box-shadow: 0 0 0 1px rgba(255,255,255,0.9), 0 0 0 2px rgba(233,84,32,0.18);
+            pointer-events: none;
+            z-index: 20;
         }
 
         /* ===== Page-break indicator on page ===== */
@@ -777,6 +1503,7 @@ function getWebviewHtml({
             font-size: 9px; color: #c44; cursor: pointer;
             background: rgba(255,255,255,0.9); padding: 1px 6px;
             border-radius: 3px; border: 1px solid #c44;
+            z-index: 18;
         }
         .pb-indicator:hover { background: #fee; }
 
@@ -808,12 +1535,15 @@ function getWebviewHtml({
 
         #measure-area {
             position: absolute; left: -99999px; top: 0; visibility: hidden;
-            padding: 0 12px; box-sizing: border-box;
+            box-sizing: border-box;
         }
     </style>
 </head>
-<body>
+<body class="pdf-faithful-mode">
     <div id="toolbar">
+        <button id="btn-save-md" title="現在のMarkdownを保存します">💾 保存</button>
+        <button id="btn-export-pdf" title="Markdown PDF でPDFを出力します">📤 PDF出力</button>
+        <div class="separator"></div>
         <button id="btn-insert-pb" title="マウス位置のテキストに対応する位置へ改ページ挿入。未指定時はエディタカーソル位置を使用">📄 改ページ挿入</button>
         <button id="btn-remove-nearest" title="最寄りの改ページ削除">🗑 最寄り削除</button>
         <button id="btn-remove-all" class="danger" title="全改ページ削除">✕ 全削除</button>
@@ -841,19 +1571,21 @@ function getWebviewHtml({
                 <span class="vd" id="scale-val">${pdfConfig.scale}</span>
             </div>
         </div>
-        <div class="sg">
+        <div class="sg preview-adjust" id="line-height-group">
             <label>行間 (line-height)</label>
             <div class="sr">
-                <input type="range" id="set-lh" min="1.0" max="2.5" step="0.1" value="1.6">
+                <input type="range" id="set-lh" min="1.0" max="2.5" step="0.01" value="1.6">
                 <span class="vd" id="lh-val">1.6</span>
             </div>
+            <p class="sg-hint">変更時に markdown-pdf 用の管理 CSS へ保存します。</p>
         </div>
-        <div class="sg">
+        <div class="sg preview-adjust" id="font-size-group">
             <label>フォントサイズ</label>
             <div class="sr">
                 <input type="range" id="set-fs" min="8" max="24" step="1" value="14">
                 <span class="vd" id="fs-val">14px</span>
             </div>
+            <p class="sg-hint">PDF と同じ CSS を更新するので、プレビューと出力がそろいます。</p>
         </div>
     </div>
 
@@ -869,13 +1601,22 @@ function getWebviewHtml({
         const pageBreakLines = ${JSON.stringify(pageBreakLines)};
         const blockSourceLines = ${JSON.stringify(blockSourceLines)};
         const totalSourceLines = ${JSON.stringify(totalSourceLines)};
+        const initialSelection = ${JSON.stringify(selectionInfo)};
+        const initialTypography = ${JSON.stringify(initialTypography)};
 
         const PX_PER_MM = 96 / 25.4;
         const savedState = vscode.getState() || {};
         const previewState = {
-            lineHeight: typeof savedState.lineHeight === 'number' ? savedState.lineHeight : 1.6,
-            fontSize: typeof savedState.fontSize === 'number' ? savedState.fontSize : 14,
+            lineHeight: typeof initialTypography.lineHeightRatio === 'number' ? initialTypography.lineHeightRatio : ${DEFAULT_MARKDOWN_PDF_LINE_HEIGHT_RATIO},
+            fontSize: typeof initialTypography.fontSizePx === 'number' ? initialTypography.fontSizePx : ${DEFAULT_MARKDOWN_PDF_FONT_SIZE},
             uiZoom: typeof savedState.uiZoom === 'number' ? savedState.uiZoom : 1
+        };
+        const selectionState = {
+            anchorLine: typeof initialSelection.anchorLine === 'number' ? initialSelection.anchorLine : -1,
+            activeLine: typeof initialSelection.activeLine === 'number' ? initialSelection.activeLine : -1,
+            startLine: typeof initialSelection.startLine === 'number' ? initialSelection.startLine : -1,
+            endLine: typeof initialSelection.endLine === 'number' ? initialSelection.endLine : -1,
+            isEmpty: initialSelection.isEmpty !== false
         };
         const interactionState = {
             insertLine: -1,
@@ -903,16 +1644,26 @@ function getWebviewHtml({
         const cWidth = pageWidthPx - mLeft - mRight;
         const cHeight = pageHeightPx - mTop - mBot;
 
+        function getFontSizePx() {
+            return previewState.fontSize;
+        }
+
         function getLineHeightPx() {
             return previewState.fontSize * previewState.lineHeight;
         }
 
         function persistPreviewState() {
-            vscode.setState(previewState);
+            vscode.setState({
+                uiZoom: previewState.uiZoom
+            });
         }
 
         function clamp(value, min, max) {
             return Math.max(min, Math.min(max, value));
+        }
+
+        function formatLineHeightValue(value) {
+            return Number(value.toFixed(2)).toString();
         }
 
         function formatInsertLabel(insertLine) {
@@ -927,7 +1678,11 @@ function getWebviewHtml({
 
         function updatePageInfo(total) {
             interactionState.totalPages = total;
-            const parts = [total + ' ページ', '表示 ' + Math.round(previewState.uiZoom * 100) + '%'];
+            const parts = [
+                total + ' ページ',
+                '表示 ' + Math.round(previewState.uiZoom * 100) + '%',
+                'PDF忠実'
+            ];
             document.getElementById('page-info').textContent = parts.join(' | ');
         }
 
@@ -944,18 +1699,110 @@ function getWebviewHtml({
             const firstPage = document.querySelector('.a4-page');
             if (!firstPage) return;
             const pageRect = firstPage.getBoundingClientRect();
-            // Place button just to the left of the A4 page
             const btnWidth = btn.offsetWidth || 30;
-            btn.style.left = Math.max(2, pageRect.left - btnWidth - 6) + 'px';
+            btn.style.left = Math.max(2, pageRect.left - btnWidth - 2) + 'px';
+        }
+
+        function updatePreviewAdjustControls() {
+            const lhSlider = document.getElementById('set-lh');
+            const lhDisp = document.getElementById('lh-val');
+            const fsSlider = document.getElementById('set-fs');
+            const fsDisp = document.getElementById('fs-val');
+
+            lhSlider.value = String(previewState.lineHeight);
+            fsSlider.value = String(previewState.fontSize);
+            lhDisp.textContent = formatLineHeightValue(previewState.lineHeight);
+            fsDisp.textContent = previewState.fontSize + 'px';
+        }
+
+        function applyPreviewMode() {
+            document.body.classList.add('pdf-faithful-mode');
+            updatePreviewAdjustControls();
+            updatePageInfo(interactionState.totalPages || 0);
+        }
+
+        function updateSelectionState(nextSelection) {
+            selectionState.anchorLine = typeof nextSelection?.anchorLine === 'number' ? nextSelection.anchorLine : -1;
+            selectionState.activeLine = typeof nextSelection?.activeLine === 'number' ? nextSelection.activeLine : -1;
+            selectionState.startLine = typeof nextSelection?.startLine === 'number' ? nextSelection.startLine : -1;
+            selectionState.endLine = typeof nextSelection?.endLine === 'number' ? nextSelection.endLine : -1;
+            selectionState.isEmpty = nextSelection?.isEmpty !== false;
+        }
+
+        function getBlockLineRange(block) {
+            const start = Number(block.dataset.sourceLine || -1);
+            const rawEnd = Number(block.dataset.sourceLineEnd || start);
+            return {
+                start,
+                end: rawEnd >= start ? rawEnd : start
+            };
+        }
+
+        function findClosestBlockForLine(line) {
+            if (!Number.isInteger(line) || line < 0) {
+                return null;
+            }
+
+            let best = null;
+            document.querySelectorAll('.page-content').forEach((pageContent, pageIndex) => {
+                Array.from(pageContent.querySelectorAll(':scope > .md-block[data-source-line]')).forEach((block, blockIndex) => {
+                    const range = getBlockLineRange(block);
+                    if (range.start < 0) {
+                        return;
+                    }
+
+                    const distance = line < range.start
+                        ? range.start - line
+                        : (line > range.end ? line - range.end : 0);
+
+                    if (
+                        !best ||
+                        distance < best.distance ||
+                        (distance === best.distance && pageIndex < best.pageIndex) ||
+                        (distance === best.distance && pageIndex === best.pageIndex && blockIndex < best.blockIndex)
+                    ) {
+                        best = {
+                            pageContent,
+                            block,
+                            pageIndex,
+                            blockIndex,
+                            distance,
+                            start: range.start,
+                            end: range.end
+                        };
+                    }
+                });
+            });
+
+            return best;
+        }
+
+        function getCursorTopForBlock(target) {
+            if (!target) {
+                return 0;
+            }
+
+            const lineHeight = getLineHeightPx();
+            const available = Math.max(0, target.block.offsetHeight - lineHeight);
+            if (target.end <= target.start || selectionState.activeLine <= target.start) {
+                return target.block.offsetTop + Math.min(4, available);
+            }
+
+            const ratio = clamp(
+                (selectionState.activeLine - target.start) / Math.max(1, (target.end - target.start) + 1),
+                0,
+                1
+            );
+            return target.block.offsetTop + Math.round(available * ratio);
+        }
+
+        function renderEditorCursor() {
+            document.querySelectorAll('.editor-cursor').forEach(cursor => cursor.remove());
         }
 
         // Reposition on scroll and resize
         window.addEventListener('scroll', positionFixedInsertBtn);
         window.addEventListener('resize', positionFixedInsertBtn);
-
-        function hideInsertControls(exceptAction) {
-            // No-op: per-page insert buttons removed; fixed button handles everything
-        }
 
         function toLayoutPixels(renderedPixels) {
             return renderedPixels / previewState.uiZoom;
@@ -1045,6 +1892,28 @@ function getWebviewHtml({
                 return;
             }
             interactionState.insertLine = target.line;
+            renderInsertMarker();
+        }
+
+        function resolveLineWithinBlock(block, clientY, insertAfterLine) {
+            const range = getBlockLineRange(block);
+            if (range.start < 0) {
+                return -1;
+            }
+            const blockRect = block.getBoundingClientRect();
+            const maxLine = Math.max(range.start, Math.min(insertAfterLine, range.end + 1));
+            const slotCount = Math.max(1, maxLine - range.start);
+            const ratio = clamp(
+                (clientY - blockRect.top) / Math.max(1, blockRect.height || 1),
+                0,
+                1
+            );
+            return clamp(range.start + Math.round(ratio * slotCount), range.start, maxLine);
+        }
+
+        function getDisplayTopFromClientY(pageEl, clientY) {
+            const pageRect = pageEl.getBoundingClientRect();
+            return toLayoutPixels(clientY - pageRect.top);
         }
 
         function resolveInsertTarget(pageEl, pageContent, clientX, clientY, insertAfterLine) {
@@ -1055,10 +1924,10 @@ function getWebviewHtml({
             if (block) {
                 const pageRect = pageEl.getBoundingClientRect();
                 const blockRect = block.getBoundingClientRect();
-                const line = Number(block.dataset.sourceLine || -1);
+                const line = resolveLineWithinBlock(block, clientY, insertAfterLine);
                 return {
                     line,
-                    top: getDisplayTopFromRange(range, pageRect, toLayoutPixels(blockRect.top - pageRect.top))
+                    top: getDisplayTopFromRange(range, pageRect, getDisplayTopFromClientY(pageEl, clientY))
                 };
             }
             return resolveBoundaryTarget(pageEl, pageContent, clientX, clientY, insertAfterLine);
@@ -1066,7 +1935,7 @@ function getWebviewHtml({
 
         function updateInsertTargetFromSelection(pageEl, pageContent, action, insertAfterLine) {
             const selection = window.getSelection();
-            if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+            if (!selection || selection.rangeCount === 0) {
                 return;
             }
             const range = selection.getRangeAt(0);
@@ -1076,11 +1945,15 @@ function getWebviewHtml({
             const selectedBlock = getBlockFromNode(range.startContainer, pageContent);
             if (selectedBlock) {
                 const pageRect = pageEl.getBoundingClientRect();
-                const blockRect = selectedBlock.getBoundingClientRect();
-                const line = Number(selectedBlock.dataset.sourceLine || -1);
+                const rects = range.getClientRects();
+                const rect = rects.length ? rects[0] : range.getBoundingClientRect();
+                const pointY = rect && (rect.height || rect.width)
+                    ? rect.top + ((rect.height || 16) / 2)
+                    : selectedBlock.getBoundingClientRect().top;
+                const line = resolveLineWithinBlock(selectedBlock, pointY, insertAfterLine);
                 setInsertTarget(action, {
                     line,
-                    top: getDisplayTopFromRange(range, pageRect, toLayoutPixels(blockRect.top - pageRect.top))
+                    top: getDisplayTopFromRange(range, pageRect, getDisplayTopFromClientY(pageEl, pointY))
                 });
                 return;
             }
@@ -1092,24 +1965,116 @@ function getWebviewHtml({
             setInsertTarget(action, resolveInsertTarget(pageEl, pageContent, rect.left, rect.top + (rect.height / 2), insertAfterLine));
         }
 
-        // Track which page-break-line index corresponds to each page boundary
-        let pageBoundaryBreakLines = [];
+        function getInsertTopForTarget(target, insertLine) {
+            if (!target) {
+                return 0;
+            }
+            const rangeSize = Math.max(1, (target.end - target.start) + 1);
+            const ratio = clamp((insertLine - target.start) / rangeSize, 0, 1);
+            return target.block.offsetTop + Math.round((target.block.offsetHeight || getLineHeightPx()) * ratio);
+        }
+
+        function renderInsertMarker() {
+            document.querySelectorAll('.insert-marker').forEach(marker => marker.remove());
+            if (!Number.isInteger(interactionState.insertLine) || interactionState.insertLine < 0) {
+                return;
+            }
+
+            const target = interactionState.insertLine >= totalSourceLines
+                ? findClosestBlockForLine(Math.max(0, totalSourceLines - 1))
+                : findClosestBlockForLine(interactionState.insertLine);
+            if (!target) {
+                return;
+            }
+
+            const marker = document.createElement('div');
+            marker.className = 'insert-marker';
+            marker.style.top = getInsertTopForTarget(target, interactionState.insertLine) + 'px';
+            marker.dataset.label = formatInsertLabel(interactionState.insertLine);
+            target.pageContent.appendChild(marker);
+        }
 
         // Content height available per page in layout (zoom-free) pixels.
         // All measurements in expandMeasuredBlocks/paginate use this unit.
         const cHeightLayout = cHeight / scale;
 
+        function shouldReplaceStatusSymbol(textNode) {
+            if (!textNode || !textNode.parentElement) {
+                return false;
+            }
+            return !textNode.parentElement.closest('code, pre, script, style');
+        }
+
+        function createStatusSymbolFragment(text) {
+            const fragment = document.createDocumentFragment();
+            for (const char of text) {
+                if (char === '✅') {
+                    const check = document.createElement('span');
+                    check.className = 'mdpdf-status mdpdf-status-check';
+                    check.setAttribute('role', 'img');
+                    check.setAttribute('aria-label', 'checked');
+                    fragment.appendChild(check);
+                    continue;
+                }
+                if (char === '❌') {
+                    const cross = document.createElement('span');
+                    cross.className = 'mdpdf-status mdpdf-status-cross';
+                    cross.setAttribute('role', 'img');
+                    cross.setAttribute('aria-label', 'not available');
+                    cross.textContent = '×';
+                    fragment.appendChild(cross);
+                    continue;
+                }
+                fragment.appendChild(document.createTextNode(char));
+            }
+            return fragment;
+        }
+
+        function normalizeStatusSymbols(root) {
+            if (!root) {
+                return;
+            }
+
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+                acceptNode(node) {
+                    if (!/[✅❌]/.test(node.nodeValue || '')) {
+                        return NodeFilter.FILTER_REJECT;
+                    }
+                    return shouldReplaceStatusSymbol(node)
+                        ? NodeFilter.FILTER_ACCEPT
+                        : NodeFilter.FILTER_REJECT;
+                }
+            });
+
+            const targets = [];
+            let current = walker.nextNode();
+            while (current) {
+                targets.push(current);
+                current = walker.nextNode();
+            }
+
+            for (const node of targets) {
+                const parent = node.parentNode;
+                if (!parent) {
+                    continue;
+                }
+                parent.replaceChild(createStatusSymbolFragment(node.nodeValue || ''), node);
+            }
+        }
+
         function renderPages() {
             const m = document.getElementById('measure-area');
+            m.className = 'mdpdf-root';
             // Measure WITHOUT zoom so getBoundingClientRect returns layout px.
             // Width = cWidth/scale = the CSS px width that content will occupy
             // (page-content also uses this width, then zoom scales it to cWidth).
             m.style.width = (cWidth / scale) + 'px';
-            m.style.fontSize = previewState.fontSize + 'px';
+            m.style.fontSize = getFontSizePx() + 'px';
             m.style.lineHeight = getLineHeightPx() + 'px';
             m.style.zoom = '1';   // measure in layout px, not viewport px
             m.style.transform = 'none';
             m.innerHTML = htmlBody;
+            normalizeStatusSymbols(m);
 
             const imgs = m.querySelectorAll('img');
             Promise.all(Array.from(imgs).map(img =>
@@ -1169,7 +2134,30 @@ function getWebviewHtml({
             return height;
         }
 
-        function splitTableIntoFragments(tableEl, sourceLine, measureRoot) {
+        function estimateTableFragmentLineRange(sourceLine, sourceLineEnd, totalRows, rowStartIndex, rowCount, includeCaption) {
+            if (sourceLine < 0 || sourceLineEnd < sourceLine || totalRows <= 0) {
+                return { sourceLine, sourceLineEnd: Math.max(sourceLine, sourceLineEnd) };
+            }
+
+            const headerLineCount = Math.min(2, Math.max(0, sourceLineEnd - sourceLine));
+            const bodyStartLine = Math.min(sourceLineEnd, sourceLine + headerLineCount);
+            const bodyLineCount = Math.max(1, (sourceLineEnd - bodyStartLine) + 1);
+            const safeRowStart = clamp(rowStartIndex, 0, totalRows - 1);
+            const safeRowCount = clamp(rowCount, 1, totalRows - safeRowStart);
+            const fragmentStart = includeCaption
+                ? sourceLine
+                : bodyStartLine + Math.floor((bodyLineCount * safeRowStart) / totalRows);
+            const fragmentExclusiveEnd = safeRowStart + safeRowCount >= totalRows
+                ? sourceLineEnd + 1
+                : bodyStartLine + Math.ceil((bodyLineCount * (safeRowStart + safeRowCount)) / totalRows);
+
+            return {
+                sourceLine: fragmentStart,
+                sourceLineEnd: Math.max(fragmentStart, Math.min(sourceLineEnd, fragmentExclusiveEnd - 1))
+            };
+        }
+
+        function splitTableIntoFragments(tableEl, sourceLine, sourceLineEnd, measureRoot) {
             const rows = Array.from(tableEl.tBodies || []).flatMap(section => Array.from(section.rows || []));
             if (!rows.length) {
                 return [{
@@ -1177,13 +2165,15 @@ function getWebviewHtml({
                     html: tableEl.outerHTML,
                     isPB: false,
                     breakLineNum: -1,
-                    sourceLine
+                    sourceLine,
+                    sourceLineEnd
                 }];
             }
 
             const fragments = [];
             let currentRows = [];
             let lastMeasuredHeight = 0;
+            let currentRowStartIndex = 0;
 
             const finalizeFragment = (includeCaption) => {
                 if (!currentRows.length) {
@@ -1191,25 +2181,39 @@ function getWebviewHtml({
                 }
                 const fragmentTable = createMeasuredTable(tableEl, currentRows, includeCaption);
                 const height = measureFragmentHeight(measureRoot, fragmentTable);
+                const lineRange = estimateTableFragmentLineRange(
+                    sourceLine,
+                    sourceLineEnd,
+                    rows.length,
+                    currentRowStartIndex,
+                    currentRows.length,
+                    includeCaption
+                );
                 fragments.push({
                     height,
                     html: fragmentTable.outerHTML,
                     isPB: false,
                     breakLineNum: -1,
-                    sourceLine
+                    breakOrdinal: -1,
+                    sourceLine: lineRange.sourceLine,
+                    sourceLineEnd: lineRange.sourceLineEnd
                 });
                 currentRows = [];
                 lastMeasuredHeight = 0;
             };
 
             rows.forEach((row, index) => {
+                if (!currentRows.length) {
+                    currentRowStartIndex = index;
+                }
                 const nextRows = currentRows.concat(row);
                 const candidateTable = createMeasuredTable(tableEl, nextRows, fragments.length === 0);
                 const candidateHeight = measureFragmentHeight(measureRoot, candidateTable);
 
                 if (currentRows.length > 0 && candidateHeight > cHeightLayout) {
                     finalizeFragment(fragments.length === 0);
-                    currentRows.push(row);
+                    currentRows = [row];
+                    currentRowStartIndex = index;
                     const singleRowTable = createMeasuredTable(tableEl, currentRows, fragments.length === 0);
                     lastMeasuredHeight = measureFragmentHeight(measureRoot, singleRowTable);
                 } else {
@@ -1219,12 +2223,22 @@ function getWebviewHtml({
 
                 if (index === rows.length - 1 && currentRows.length > 0) {
                     const finalTable = createMeasuredTable(tableEl, currentRows, fragments.length === 0);
+                    const lineRange = estimateTableFragmentLineRange(
+                        sourceLine,
+                        sourceLineEnd,
+                        rows.length,
+                        currentRowStartIndex,
+                        currentRows.length,
+                        fragments.length === 0
+                    );
                     fragments.push({
                         height: lastMeasuredHeight || measureFragmentHeight(measureRoot, finalTable),
                         html: finalTable.outerHTML,
                         isPB: false,
                         breakLineNum: -1,
-                        sourceLine
+                        breakOrdinal: -1,
+                        sourceLine: lineRange.sourceLine,
+                        sourceLineEnd: lineRange.sourceLineEnd
                     });
                 }
             });
@@ -1242,11 +2256,17 @@ function getWebviewHtml({
                     (el.style && el.style.pageBreakAfter === 'always') ||
                     (el.tagName === 'DIV' && el.style.cssText.includes('page-break'));
                 let breakLineNum = -1;
+                let breakOrdinal = -1;
                 if (isPB && expanded._pbLineIdx < pageBreakLines.length) {
+                    breakOrdinal = expanded._pbLineIdx;
                     breakLineNum = pageBreakLines[expanded._pbLineIdx++];
                 }
 
                 const sourceLine = blockSourceLines[index] ?? -1;
+                const nextSourceLine = blockSourceLines[index + 1] ?? totalSourceLines;
+                const sourceLineEnd = sourceLine >= 0
+                    ? Math.max(sourceLine, nextSourceLine - 1)
+                    : -1;
                 const rect = el.getBoundingClientRect();
                 const top = rect.top - measureRect.top;
                 const bottom = rect.bottom - measureRect.top;
@@ -1258,7 +2278,7 @@ function getWebviewHtml({
                 const computedMarginBottom = parseFloat(cs.marginBottom) || 0;
 
                 if (!isPB && el.tagName === 'TABLE') {
-                    const fragments = splitTableIntoFragments(el, sourceLine, measureRoot);
+                    const fragments = splitTableIntoFragments(el, sourceLine, sourceLineEnd, measureRoot);
                     if (fragments.length > 0) {
                         fragments[0].height += Math.max(0, top - previousBottom);
                         fragments[0].marginTop = computedMarginTop;
@@ -1281,7 +2301,9 @@ function getWebviewHtml({
                     html: el.outerHTML,
                     isPB,
                     breakLineNum,
+                    breakOrdinal,
                     sourceLine,
+                    sourceLineEnd,
                     marginTop: computedMarginTop,
                     marginBottom: computedMarginBottom
                 });
@@ -1295,15 +2317,15 @@ function getWebviewHtml({
         function paginate(m) {
             const container = document.getElementById('page-container');
             container.innerHTML = '';
-            pageBoundaryBreakLines = [];
-            interactionState.insertLine = -1;
 
             const blocks = Array.from(m.children);
             if (!blocks.length) {
                 container.appendChild(createGap(0));
-                container.appendChild(createPage(1, 1, '', [], -1, totalSourceLines));
+                container.appendChild(createPage(1, 1, '', [], -1, -1, totalSourceLines));
                 updatePageInfo(1);
                 applyPreviewZoom();
+                renderEditorCursor();
+                renderInsertMarker();
                 return;
             }
 
@@ -1348,7 +2370,7 @@ function getWebviewHtml({
                 }
 
                 if (curH + b.height + boundaryCost > cHeightLayout && cur.length > 0) {
-                    pages.push({ blocks: cur, breakLineNum: -1, firstLine: getFirstSourceLine(cur) });
+                    pages.push({ blocks: cur, breakLineNum: -1, breakOrdinal: -1, firstLine: getFirstSourceLine(cur) });
                     prevBlock = cur[cur.length - 1] || null;
                     cur = []; curH = 0;
                     // Recalculate boundaryCost for the fresh page
@@ -1361,7 +2383,7 @@ function getWebviewHtml({
 
                 if (b.isPB) {
                     if (cur.length > 0) {
-                        pages.push({ blocks: cur, breakLineNum: b.breakLineNum, firstLine: getFirstSourceLine(cur) });
+                        pages.push({ blocks: cur, breakLineNum: b.breakLineNum, breakOrdinal: b.breakOrdinal, firstLine: getFirstSourceLine(cur) });
                         prevBlock = cur[cur.length - 1] || null;
                     }
                     cur = []; curH = 0;
@@ -1371,8 +2393,8 @@ function getWebviewHtml({
                 cur.push(b);
                 curH += b.height + boundaryCost;
             }
-            if (cur.length > 0) pages.push({ blocks: cur, breakLineNum: -1, firstLine: getFirstSourceLine(cur) });
-            if (!pages.length) pages.push({ blocks: [], breakLineNum: -1, firstLine: 0 });
+            if (cur.length > 0) pages.push({ blocks: cur, breakLineNum: -1, breakOrdinal: -1, firstLine: getFirstSourceLine(cur) });
+            if (!pages.length) pages.push({ blocks: [], breakLineNum: -1, breakOrdinal: -1, firstLine: 0 });
 
             const total = pages.length;
             container.appendChild(createGap(Math.max(0, pages[0].firstLine)));
@@ -1381,13 +2403,14 @@ function getWebviewHtml({
                 const insertAfterLine = i + 1 < pages.length
                     ? Math.max(0, pages[i + 1].firstLine)
                     : totalSourceLines;
-                container.appendChild(createPage(i + 1, total, html, pg.blocks, pg.breakLineNum, insertAfterLine));
-                pageBoundaryBreakLines.push(pg.breakLineNum);
+                container.appendChild(createPage(i + 1, total, html, pg.blocks, pg.breakLineNum, pg.breakOrdinal, insertAfterLine));
                 container.appendChild(createGap(insertAfterLine));
             });
 
             updatePageInfo(total);
             applyPreviewZoom();
+            renderEditorCursor();
+            renderInsertMarker();
         }
 
         function createGap(insertLine) {
@@ -1400,7 +2423,7 @@ function getWebviewHtml({
             return gap;
         }
 
-        function createPage(num, total, html, blocks, breakLineNum, insertAfterLine) {
+        function createPage(num, total, html, blocks, breakLineNum, breakOrdinal, insertAfterLine) {
             const pg = document.createElement('div');
             pg.className = 'a4-page';
             pg.style.width = pageWidthPx + 'px';
@@ -1421,8 +2444,8 @@ function getWebviewHtml({
 
             // Content
             const c = document.createElement('div');
-            c.className = 'page-content';
-            c.style.cssText = 'top:'+mTop+'px;left:'+mLeft+'px;width:'+(cWidth/scale)+'px;height:'+(cHeight/scale)+'px;font-size:'+previewState.fontSize+'px;line-height:'+getLineHeightPx()+'px;zoom:'+scale+';overflow:hidden;';
+            c.className = 'page-content mdpdf-root';
+            c.style.cssText = 'top:'+mTop+'px;left:'+mLeft+'px;width:'+(cWidth/scale)+'px;height:'+(cHeight/scale)+'px;font-size:'+getFontSizePx()+'px;line-height:'+getLineHeightPx()+'px;zoom:'+scale+';overflow:hidden;';
             c.innerHTML = html;
             Array.from(c.children).forEach((child, index) => {
                 const block = blocks[index];
@@ -1431,15 +2454,21 @@ function getWebviewHtml({
                 }
                 child.classList.add('md-block');
                 child.dataset.sourceLine = String(block.sourceLine);
+                if (typeof block.sourceLineEnd === 'number' && block.sourceLineEnd >= block.sourceLine) {
+                    child.dataset.sourceLineEnd = String(block.sourceLineEnd);
+                }
             });
             pg.appendChild(c);
 
-            // Update interactionState.insertLine on mouse events (no visible per-page button)
-            c.addEventListener('mousemove', event => {
+            // Click / selection determines the exact insertion point.
+            c.addEventListener('click', event => {
                 const target = resolveInsertTarget(pg, c, event.clientX, event.clientY, insertAfterLine);
                 if (target && typeof target.line === 'number' && target.line >= 0) {
-                    interactionState.insertLine = target.line;
+                    setInsertTarget('click', target);
                 }
+            });
+            c.addEventListener('mouseup', () => {
+                updateInsertTargetFromSelection(pg, c, 'selection', insertAfterLine);
             });
 
             // Footer
@@ -1455,8 +2484,15 @@ function getWebviewHtml({
                 ind.className = 'pb-indicator';
                 ind.textContent = '✕ 改ページ (L' + (breakLineNum + 1) + ')';
                 ind.title = 'クリックでこの改ページを削除';
-                ind.addEventListener('click', () => {
-                    vscode.postMessage({ command: 'removePageBreak', line: breakLineNum });
+                ind.addEventListener('click', event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    vscode.postMessage({
+                        command: 'removePageBreak',
+                        line: breakLineNum,
+                        ordinal: breakOrdinal,
+                        hintLine: breakLineNum
+                    });
                 });
                 pg.appendChild(ind);
             }
@@ -1465,6 +2501,12 @@ function getWebviewHtml({
         }
 
         // ===== Toolbar buttons =====
+        document.getElementById('btn-save-md').addEventListener('click', () => {
+            vscode.postMessage({ command: 'saveMarkdown' });
+        });
+        document.getElementById('btn-export-pdf').addEventListener('click', () => {
+            vscode.postMessage({ command: 'exportPdf' });
+        });
         document.getElementById('btn-insert-pb').addEventListener('click', () => {
             const insertLine = Number.isInteger(interactionState.insertLine) && interactionState.insertLine >= 0
                 ? interactionState.insertLine
@@ -1507,20 +2549,40 @@ function getWebviewHtml({
 
         const lhSlider = document.getElementById('set-lh');
         const lhDisp = document.getElementById('lh-val');
+        function commitTypographySettings() {
+            vscode.postMessage({
+                command: 'updateTypography',
+                fontSizePx: previewState.fontSize,
+                lineHeightRatio: previewState.lineHeight
+            });
+        }
+
         lhSlider.addEventListener('input', () => {
             previewState.lineHeight = parseFloat(lhSlider.value);
-            lhDisp.textContent = lhSlider.value;
-            persistPreviewState();
+            updatePreviewAdjustControls();
             renderPages();
         });
+        lhSlider.addEventListener('change', commitTypographySettings);
 
         const fsSlider = document.getElementById('set-fs');
         const fsDisp = document.getElementById('fs-val');
         fsSlider.addEventListener('input', () => {
             previewState.fontSize = parseFloat(fsSlider.value);
-            fsDisp.textContent = fsSlider.value + 'px';
-            persistPreviewState();
+            updatePreviewAdjustControls();
             renderPages();
+        });
+        fsSlider.addEventListener('change', commitTypographySettings);
+
+        window.addEventListener('message', event => {
+            const message = event.data;
+            if (!message || typeof message !== 'object') {
+                return;
+            }
+
+            if (message.command === 'updateEditorSelection') {
+                updateSelectionState(message.selection || {});
+                renderEditorCursor();
+            }
         });
 
         window.addEventListener('wheel', event => {
@@ -1538,11 +2600,7 @@ function getWebviewHtml({
             applyPreviewZoom();
         }, { passive: false });
 
-        lhSlider.value = String(previewState.lineHeight);
-        lhDisp.textContent = String(previewState.lineHeight);
-        fsSlider.value = String(previewState.fontSize);
-        fsDisp.textContent = previewState.fontSize + 'px';
-
+        applyPreviewMode();
         renderPages();
     </script>
 </body>
